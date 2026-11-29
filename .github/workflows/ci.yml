@@ -86,6 +86,20 @@ jobs:
             echo "Prettier is not configured; no formatting check is available."
           fi
 
+      - name: Debug NativeWind dependencies
+        run: |
+          echo "===== NODE ====="
+          node --version
+
+          echo "===== NPM ====="
+          npm --version
+
+          echo "===== NATIVEWIND / TAILWIND ====="
+          npm ls nativewind tailwindcss
+
+          echo "===== BABEL PRESET EXPO ====="
+          npm ls babel-preset-expo
+
       - name: Expo Doctor
         run: npx --yes expo-doctor@1.21.9
 
