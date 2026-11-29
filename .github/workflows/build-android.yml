@@ -1,0 +1,191 @@
+name: Android EAS Build
+
+on:
+  push:
+    branches: [develop]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Android build profile
+        type: choice
+        options: [preview, production]
+        default: preview
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+concurrency:
+  group: android-build-${{ github.ref }}-${{ inputs.profile || 'automatic' }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Required CI and security gates
+    uses: $/.github/workflows/ci.yml
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    with:
+      audit_threshold: high
+
+  plan:
+    name: Select and validate build profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: ci
+    permissions:
+      contents: read
+    outputs:
+      profile: ${{ steps.profile.outputs.profile }}
+      environment: ${{ steps.profile.outputs.environment }}
+      version: ${{ steps.profile.outputs.version }}
+      artifact_extension: ${{ steps.profile.outputs.artifact_extension }}
+      sha: ${{ steps.profile.outputs.sha }}
+    steps:
+      - name: Checkout selected commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate profile, version, and EAS project link
+        id: profile
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          MANUAL_PROFILE: ${{ inputs.profile }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const app = JSON.parse(fs.readFileSync('app.json', 'utf8')).expo;
+          const eas = JSON.parse(fs.readFileSync('eas.json', 'utf8'));
+          const projectId = app.extra?.eas?.projectId;
+          const sha = process.env.COMMIT_SHA;
+          const shortSha = execFileSync('git', ['rev-parse', '--short', sha], { encoding: 'utf8' }).trim();
+          let profile;
+          let environment;
+
+          if (process.env.EVENT_NAME === 'push' && process.env.REF_TYPE === 'branch') {
+            profile = 'preview';
+            environment = 'staging';
+          } else if (process.env.EVENT_NAME === 'push' && process.env.REF_TYPE === 'tag') {
+            profile = 'production';
+            environment = 'production';
+          } else if (process.env.EVENT_NAME === 'workflow_dispatch') {
+            profile = process.env.MANUAL_PROFILE || 'preview';
+            environment = profile === 'production' ? 'production' : 'staging';
+            if (profile === 'production' && process.env.REF_NAME !== 'master') {
+              throw new Error('Manual production builds are only allowed from master.');
+            }
+          } else {
+            throw new Error('This event is not authorized to start an Android build.');
+          }
+
+          if (!eas.build?.[profile]) {
+            throw new Error(`The EAS profile "${profile}" is not configured.`);
+          }
+          if (!projectId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(projectId)) {
+            throw new Error('EAS project is not linked. Run "npx eas-cli@27.11.0 init" and commit the generated app.json projectId.');
+          }
+          if (process.env.EVENT_NAME === 'push' && process.env.REF_TYPE === 'tag') {
+            if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(process.env.REF_NAME)) {
+              throw new Error('Release tags must use the vMAJOR.MINOR.PATCH format.');
+            }
+            if (process.env.REF_NAME.slice(1) !== app.version) {
+              throw new Error(`Release tag ${process.env.REF_NAME} does not match Expo version ${app.version}.`);
+            }
+          }
+
+          const extension = profile === 'preview' ? 'apk' : 'aab';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+            `profile=${profile}`,
+            `environment=${environment}`,
+            `version=${app.version}`,
+            `artifact_extension=${extension}`,
+            `sha=${sha}`,
+            '',
+          ].join('\n'));
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+            '### Android build plan',
+            '',
+            `- EAS profile: \`${profile}\``,
+            `- GitHub Environment: \`${environment}\``,
+            `- App version: \`${app.version}\``,
+            `- Commit: \`${shortSha}\``,
+            `- Artifact format: \`.${extension}\``,
+            '',
+          ].join('\n'));
+          NODE
+
+  build:
+    name: EAS Android ${{ needs.plan.outputs.profile }} build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    needs: [ci, plan]
+    environment:
+      name: ${{ needs.plan.outputs.environment }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run EAS Build
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EAS_PROFILE: ${{ needs.plan.outputs.profile }}
+          APP_VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          if [[ -z "$EXPO_TOKEN" ]]; then
+            echo "EXPO_TOKEN is required in the selected GitHub Environment."
+            exit 1
+          fi
+          npx --yes eas-cli@27.11.0 build \
+            --platform android \
+            --profile "$EAS_PROFILE" \
+            --message "$EAS_PROFILE $APP_VERSION (${COMMIT_SHA:0:7})" \
+            --non-interactive \
+            --json \
+            --wait > "$RUNNER_TEMP/eas-build-response.json"
+
+      - name: Download Android artifact without exposing its signed URL
+        env:
+          ARTIFACT_EXTENSION: ${{ needs.plan.outputs.artifact_extension }}
+          EAS_PROFILE: ${{ needs.plan.outputs.profile }}
+          APP_VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          destination="$RUNNER_TEMP/android-${EAS_PROFILE}-${APP_VERSION}-${COMMIT_SHA:0:7}.${ARTIFACT_EXTENSION}"
+          node scripts/download-eas-artifact.cjs \
+            "$RUNNER_TEMP/eas-build-response.json" \
+            "$destination" \
+            "$ARTIFACT_EXTENSION"
+          echo "artifact_path=$destination" >> "$GITHUB_ENV"
+
+      - name: Store Android build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-${{ needs.plan.outputs.profile }}-${{ needs.plan.outputs.version }}-${{ github.sha }}
+          path: ${{ env.artifact_path }}
+          if-no-files-found: error
+          retention-days: 30
