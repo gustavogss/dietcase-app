@@ -41,6 +41,11 @@
     "typecheck": "tsc --noEmit"
   },
   "private": true,
+  "expo": {
+    "install": {
+      "exclude": ["react-native-svg"]
+    }
+  },
   "overrides": {
     "@grpc/grpc-js": "^1.13.6",
     "@expo/fingerprint": {
